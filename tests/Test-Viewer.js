@@ -87,6 +87,20 @@ console.log('Power-on KPIs never count missing firmware as 0 (review 1, finding 
   check('Windows-only view includes both boots (20 s, 2 of 2)', /20\.0 s/.test(k2) && k2.includes('2 of 2 boots measured'));
 }
 
+{
+  const missing = boot(0, { totals: { readyMs: 20000, signInToReadyMs: null },
+    phases: [{ key: 'boot', startMs: 0, durMs: 14000 }, { key: 'logonTasks', startMs: 14000, durMs: 6000 }] });
+  const r = render({ schema: 3, device: {}, sources: {}, boots: [missing] });
+  button(r.$('f-view'), 'Sign-in → ready').click();
+  check('missing sign-in start excludes task-only boot from chart and median', r.$('kpis').textContent.includes('No boots in this range') && r.$('chart').textContent.includes('No boots'));
+  const partial = boot(1);
+  partial.totals.firmwareMs = 10000;
+  partial.totals.loaderMs = null;
+  const v = render({ schema: 3, device: {}, sources: {}, boots: [partial] });
+  button(v.$('f-view'), 'Power-on → ready').click();
+  check('missing loader is not zero', v.$('kpis').textContent.includes('No boots in this range'));
+}
+
 console.log('Unknown sign-in wait is not shown as wait-excluded (review 1, finding 5)');
 {
   const unknown = boot(1, { totals: { readyMs: 60000, readyExclWaitMs: null, coreBootMs: null, signInToReadyMs: 5000, signInWaitMs: null }, phases: [{ key: 'boot', startMs: 0, durMs: 60000 }] });
@@ -103,6 +117,7 @@ console.log('Reserved names and per-boot statistics (review 1, findings 9 and 10
   const mdmA = { sessions: Array.from({ length: 10 }, (_, j) => ({ startMs: j, endMs: j + 1000, durMs: 1000 })), policyCount: 0, policies: [], errors: [], bursts: [], areas: [] };
   const mdmB = { sessions: [{ startMs: 0, endMs: 100000, durMs: 100000 }], policyCount: 0, policies: [], errors: [], bursts: [], areas: [] };
   const repeated = boot(5, { logon: { allTasks: t('AllLogonTasks', 5000), tasks: [t('X', 4000, 0), t('X', 4000, 1), t('X', 4000, 2)], startupApps: [], shellPhases: [] } });
+  repeated.logon.taskCount = 40;
   let r, err = null;
   try {
     r = render({ schema: 3, device: { name: 'PC', mdm: 'Intune' }, sources: {}, boots: [reserved(0), reserved(1), reserved(2), boot(3, { mdm: mdmA }), boot(4, { mdm: mdmB }), repeated] });
@@ -112,6 +127,7 @@ console.log('Reserved names and per-boot statistics (review 1, findings 9 and 10
   const sel = r && r.$('typical').all(n => n.tagName === 'SELECT')[0];
   if (sel) { sel.value = 'tasks'; sel.onchange(); }
   const typ = r ? r.$('typical').textContent : '';
+  check('capped data shows coverage warning', typ.includes('truncated for 1 of 6 boots'));
   check('typical table lists the reserved names', typ.includes('constructor') && typ.includes('__proto__') && typ.includes('toString'));
   const sel2 = r && r.$('typical').all(n => n.tagName === 'SELECT')[0];
   if (sel2) { sel2.value = 'mdm'; sel2.onchange(); }

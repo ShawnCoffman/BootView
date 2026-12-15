@@ -1,4 +1,4 @@
-# BootView
+# BootView 1.3
 
 Breaks a Windows boot into every step from **power-on to a usable desktop** – firmware, Windows boot, each Group Policy run and extension, Intune (MDM) syncs and settings, Intune Management Extension scripts and apps, sign-in, profile, logon tasks and startup apps – using data Windows **already records**. Nothing is installed or enabled on the device.
 
@@ -30,7 +30,16 @@ Run it **elevated** (or as SYSTEM) to include the sources marked ★. Requires W
 | `BootView-Report.html` | Single self-contained page (no network, no CDN): stacked timeline per boot, a power-on-to-desktop waterfall for any boot, Group Policy / Intune / IME detail, typical times across boots, table with CSV export (device identity on every row, so exports from many devices concatenate). |
 | `BootView.log` | What each run did, rolled over at 1 MB. The last line on stdout is a one-line summary, `BootView OK: …` or `BootView FAILED: …`. |
 
-Exit code is 0 on success and 1 on failure.
+Exit code is 0 on success and 1 on failure. A successful run can have incomplete optional sources.
+
+### Upgrading and recovering data
+
+1.3 keeps the single-file collector and schema 3. Replace the script and, if used, the HTML template together. Run `-FullRescan` once to refresh any historical evidence still in the logs. A rescan merges history and cannot reconstruct events that have rolled off. Older records can retain ambiguous session assignments where no new evidence survives. `-ReportOnly` recalculates timing from saved evidence without rewriting history and fails if the template is absent.
+
+- A failed Kernel-General boundary query stops collection before publishing new JSON. An empty query can still use saved boot boundaries. An unreadable history or unsupported schema stops the run and preserves the input. Restore a valid copy or choose a different output directory.
+- When an optional source is unavailable or partial, its `sources` entry records `retryFromMs`. On recovery the collector replays all channels together, bounded by `-Days` and available logs. Permanently unavailable sources do not force full rescans. The files describe the latest collection attempt, so consult source status before interpreting missing events.
+- `run` includes `sinceMs`, `freshBootStarts` (observed event 12 timestamps), `bootsSeen` (including historical anchors), `newBoots`, and `degradedSources` (including channels missing on unmanaged devices). XML decode failures appear in `sources` as `decodeErrors`. New `fieldsSeen` keys use log/provider/event ID/version and preserve earlier keys.
+- IME source diagnostics include `linesInScope` and matches after boot and sign-in windows are applied. Zero matches with lines in scope indicates that no recognition rule matched those lines.
 
 ## Intune
 
@@ -65,7 +74,8 @@ Background work (policy refreshes, Intune syncs, IME, failures) is attributed to
 
 ## Reading the numbers
 
-- **Power-on → ready** = firmware + loader + Windows start → desktop ready, **excluding** the time the sign-in screen waited for the user. Use the "Sign-in screen wait: Include" toggle to add it back.
+- **Power-on → ready** = firmware + loader + Windows start → desktop ready, **excluding** the time the sign-in screen waited for the user. Both firmware and loader timing must be known. Use the "Sign-in screen wait: Include" toggle to add it back.
+- **Ready** means Shell-Core recorded completion of `AllLogonTasks`, a proxy for desktop usability. Policy activity that continues afterward remains visible in the waterfall. Sign-in → ready requires an authentication start. A profile alone cannot establish this duration.
 - Medians, P90 and "slowest" only use boots measured for the whole of the view: the power-on view needs firmware timing, and excluding the sign-in wait needs the wait to be known (Winlogon startup notifications or the boot trace). Without that evidence the wait, *Windows start → sign-in screen* and every wait-excluded total stay empty instead of silently including the user's delay; the tiles show how many of the boots in view were measured.
 - **Windows start → sign-in screen** ends when Winlogon has finished its startup notifications (≈ Endpoint Analytics' core boot). **Sign-in → ready** runs from authentication to `AllLogonTasks` finishing (≈ core sign-in).
 - **Computer / user policy (blocking)** is how long Winlogon waited on the GPClient subscriber – the policy time the user actually felt. The *total* processing time (GroupPolicy log or System log) also includes asynchronous / background work.
@@ -73,7 +83,8 @@ Background work (policy refreshes, Intune syncs, IME, failures) is attributed to
 - Logon tasks, startup apps and shell phases overlap; their durations can add up to more than wall-clock time. Short gaps (< 150 ms) are folded into the next phase.
 - "×N typical" compares an item with its median across the boots in view (each boot counts once; an item needs 3 boots, not 3 runs); the **Typical times across boots** card gives median / P90 / worst for every phase, GP extension, Winlogon subscriber, task, app and IME item, one value per boot: an item that ran several times in a boot counts with its total (the *Runs* column).
 - Event logs roll over (Shell-Core here reached back ~10 days). Boots with no logon-task data are listed in the table but not charted.
-- On shared devices the phases follow the first sign-in of the boot – its profile load and that user's logon tasks, before that user's next sign-in, so two sessions are never combined; every further session is listed under `logon.sessions`. Background work is attributed around boot start and that first sign-in.
+- On shared devices the primary sign-in ends at the next successful authentication or next profile load for the same user, whichever comes first. Shell phases, startup apps and logon tasks use that window. Each paired profile load is listed in `logon.sessions`. Missing events can leave the primary session incomplete.
+- The collector keeps up to 30 logon tasks and 25 startup apps per boot. The typical-times table flags limited coverage. Counts before truncation are recorded as `taskCount` and `startupAppCount` on new logon records.
 - A daily incremental run also updates the boot that was already running when its window starts (long uptime): later sessions, its shutdown and what requested it are added to that boot's record.
 
 ## Data and privacy
@@ -86,6 +97,8 @@ Background work (policy refreshes, Intune syncs, IME, failures) is attributed to
 
 ## Status
 
+Run `tests\Test-Recovery.ps1` on Windows PowerShell 5.1 and PowerShell 7 alongside the suites below. It runs a standalone copy of the collector in a temporary folder with simulated event sources, including an outage spanning multiple boots, recovery, log rollover, and incompatible history.
+
 - Verified on real data on this machine: everything marked "no" above except Group Policy (workgroup PC) and Intune MDM (not enrolled), plus a 32-bit → 64-bit relaunch, incremental runs, `-Anonymize`, `-ReportOnly` and the failure path (exit 1).
 - ★ sources and Intune MDM are built from the providers' own event manifests (`Get-WinEvent -ListProvider`) and covered by the tests, but not yet seen in a real elevated run on a managed device.
 - Tests (each should end with `0 failure(s)`): `tests\Test-Parsers.ps1` (parsers, history merge, anonymisation, session matching – run it on both `powershell` and `pwsh`), `tests\Test-Collector.ps1` (runs the collector against this machine's logs with prepared history files in temporary folders: long-uptime boots, another device's history, `-ReportOnly -Anonymize`; both hosts) and `node tests\Test-Viewer.js` (renders the report in a minimal fake DOM: KPI populations, typical times, reserved names, MDM settings, CSV export). The collector records every field name it actually saw (`fieldsSeen` in `history.json`) so any mismatch is easy to spot.
@@ -94,5 +107,7 @@ Background work (policy refreshes, Intune syncs, IME, failures) is attributed to
 - PSScriptAnalyzer: clean with the repo's `PSScriptAnalyzerSettings.psd1`, which lists the four excluded rules and why (best-effort probes with empty catch blocks, Write-Host in a console tool, plural nouns for functions that return collections).
 
 ## Fleet
+
+Import `latest.json` as updates keyed by device identity and boot ID. Repeated uploads can revise older boots. Keep the newest `collectedMs` for each key, ignore older replays, and compare collection timestamps before combining files. The collector replaces files individually. A failed publication can leave different generations on disk. `-NoReport` leaves previous HTML untouched.
 
 Every file is per-device and versioned. To roll up many devices: deploy the collector through Intune (it runs as SYSTEM, so the ★ sources are included) and ship `%ProgramData%\BootView\latest.json` after each run – or `history.json` once – to a share or Log Analytics. Each file carries the device name, serial, Entra device ID and Intune device ID, so it joins to Endpoint Analytics, Intune and asset data; a multi-device viewer over the collected files is the next step.

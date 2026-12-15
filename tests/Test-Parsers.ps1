@@ -326,5 +326,52 @@ Remove-Item -Recurse -Force $tmp2
 Check 'one unreadable IME log = partial, not ok' ($script:Sources['Intune Management Extension'].status -eq 'partial' -and $script:Sources['Intune Management Extension'].message -like '1 of 2*')
 Remove-Item -Recurse -Force $OutputDir
 
+"1.3: session boundaries and readiness"
+$laterOnly = Build-Logon $shell7b $prof7b[2..3] $auth7b
+Check 'later profile cannot identify the first authentication' ($null -eq $laterOnly.profile -and $null -eq $laterOnly.user -and $null -eq $laterOnly.allTasks -and $laterOnly.sessionCount -eq 1)
+$otherShell = @((EvU 9707 ($b0 + 24000) @{Command='later.exe'} $uB), (EvU 9708 ($b0 + 26000) @{Command='later.exe'} $uB),
+    (EvU 9703 ($b0 + 91000) @{} $uA), (EvU 9704 ($b0 + 92000) @{} $uA))
+$onlyFirst = Build-Logon $otherShell $prof7b $auth7b
+Check 'shell apps and phases respect the primary session' (!$onlyFirst.startupApps.Count -and !$onlyFirst.shellPhases.Count)
+$early = [pscustomobject]@{ logon = (Build-Logon @() @() $auth7) }
+$late = [pscustomobject]@{ logon = (Build-Logon $shell7b $prof7b[2..3] $auth7b[2..3]) }
+foreach ($mergedBoot in @((Merge-Boot $early $late), (Merge-Boot $late $early))) {
+    Check 'split reads keep primary and later evidence separate' ($mergedBoot.logon.auth.startMs -eq $b0 + 20000 -and !$mergedBoot.logon.allTasks -and !$mergedBoot.logon.profile -and $mergedBoot.logon.sessionCount -eq 1)
+}
+$al.winlogon += [pscustomobject]@{ event=2; subscriber='GPClient'; startMs=$b0+12000; endMs=$b0+34000; durMs=22000 }
+$al.firmware = [pscustomobject]@{ firmwareMs=1000; loaderMs=$null }
+$clipped = Add-Derived $al
+Check 'ready ends at AllLogonTasks even when policy continues' ($clipped.totals.readyMs -eq 14000 -and $clipped.totals.signInToReadyMs -eq 4000 -and ($clipped.phases | Measure-Object durMs -Sum).Sum -eq 14000)
+Check 'missing loader prevents power-on total' ($null -eq $clipped.totals.powerOnToReadyMs)
+$r1 = Ev 7000 $b0 @{} $null; $r1.Msg = 'service A'; $r1.Rec = 1
+$r2 = Ev 7000 $b0 @{} $null; $r2.Msg = 'service B'; $r2.Rec = 2
+$issues = @(Build-Issues @($r1,$r2))
+Check 'same-ms issues survive repeated reads' (@(Merge-List $issues $issues $MergeSpecs.issues).Count -eq 2)
+$r2.Msg = 'service A'
+$same = @(Build-Issues @($r1,$r2))
+Check 'record identity distinguishes identical messages' (@(Merge-List $same $same $MergeSpecs.issues).Count -eq 2)
+
+$savedPrimary = [pscustomobject]@{ logon = (Build-Logon @() @() $auth7) }
+$cutAuth = @((Ev 1 ($b0 + 18000) @{} $null), (Ev 2 ($b0 + 18500) @{ Win32Status = '0' } $null))
+$incomplete = [pscustomobject]@{ logon = (Build-Logon $shell7b $prof7b[2..3] $cutAuth) }
+$carried = Merge-Boot $savedPrimary $incomplete -PartialRead
+Check 'partial read never replaces the saved primary, even if its first pair starts earlier' ($carried.logon.auth.startMs -eq $b0+20000 -and !$carried.logon.allTasks -and $carried.logon.sessionCount -eq 1)
+$extA = [pscustomobject]@{ id = '1'; name = 'Registry'; endMs = 10; ms = 1 }
+$extB = [pscustomobject]@{ id = '2'; name = 'Scripts'; endMs = 30; ms = 20 }
+$gpA = [pscustomobject]@{ activityId = 'same'; complete = $true; extensions = @($extA) }
+$gpB = [pscustomobject]@{ activityId = 'same'; complete = $false; extensions = @($extB) }
+$combined = @(Merge-List @($gpB) @($gpA) $MergeSpecs['policy.runs'])
+$again = @(Merge-List @($gpA) $combined $MergeSpecs['policy.runs'])
+Check 'complementary extension evidence retained on replay' ($again.Count -eq 1 -and $again[0].complete -and $again[0].extensions.Count -eq 2)
+$al.winlogon[0].endMs = $b0 + 9950
+$al.winlogon[0].startMs = $b0 + 9900
+$al.winlogon[0].subscriber = 'GPClient'
+$al.winlogon[0].durMs = 50
+$withGap = Add-Derived $al
+Check 'short gaps do not change wait or sign-in' (($withGap.phases | Where-Object key -eq signInWait).durMs -eq 50 -and ($withGap.phases | Where-Object { $_.key -in 'auth','userPolicy','other','logonTasks' } | Measure-Object durMs -Sum).Sum -eq $withGap.totals.signInToReadyMs)
+$al.logon.profile = $al.logon.auth
+$al.logon.auth = $null
+Check 'profile alone does not measure authentication to ready' ($null -eq (Add-Derived $al).totals.signInToReadyMs)
+
 "PS $($PSVersionTable.PSVersion): $fail failure(s)"
 if ($fail) { exit 1 }

@@ -124,7 +124,7 @@ if (-not $OutputDir) {
     $OutputDir = if ($IsSystem) { Join-Path $env:ProgramData 'BootView' } else { Join-Path $ScriptRoot 'output' }
 }
 $SchemaVersion = 3        # 3: device.serial / entraDeviceId / intuneDeviceId / tenantId / anonymized, logon.sessions, toolVersion
-$ToolVersion = '1.2.0'
+$ToolVersion = '1.3.0'
 $MaxHistoryBoots = 365
 $IncrementalOverlapDays = 2   # a later run re-reads this much before its predecessor's collection time
 $WindowMs = [long]$WindowMinutes * 60000
@@ -137,6 +137,7 @@ $Inv = [Globalization.CultureInfo]::InvariantCulture
 $script:Sources = [ordered]@{}
 $script:FieldsSeen = @{}
 $script:ImeStats = [ordered]@{}
+$script:ImeLines = 0
 $script:LogPath = $null
 $script:AccountCache = @{}
 
@@ -401,27 +402,30 @@ function Read-Events {
         catch {
             if (Test-Denied $_) { $status = 'denied'; $message = 'Requires an elevated session.' }
             elseif ($_.Exception.Message -match 'There is not an event log') { $status = 'missing'; $message = 'Log not present on this device.' }
+            elseif ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $status = 'error'; $message = $_.Exception.Message }
         }
     }
     Set-Source $Label $status $events.Count $message
 
+    $decodeErrors = 0
     foreach ($e in $events) {
         $data = @{}
         try {
-            $node = ([xml]$e.ToXml()).Event.EventData
-            if ($node -and $node.Data) {
+            $node = ([xml]$e.ToXml()).DocumentElement
+            if ($node) {
                 $n = 0
-                foreach ($d in @($node.Data)) {
+                foreach ($d in $node.SelectNodes("*[local-name()='EventData']/*[local-name()='Data']")) {
                     $name = $d.GetAttribute('Name')
                     if (-not $name) { $name = "param$n" }          # classic (unnamed) insertion strings
                     $data[$name] = $d.InnerText
                     $n++
                 }
             }
-        } catch { }
+        } catch { $decodeErrors++; continue }
         $msg = $null
         if ($WithMessage) { try { $msg = $e.Message } catch { } }
         $row = [pscustomobject]@{
+            Channel = $LogName
             Id  = [int]$e.Id
             T   = ConvertTo-EpochMs $e.TimeCreated
             Rec = [long]$e.RecordId
@@ -431,9 +435,17 @@ function Read-Events {
             Msg = $msg
             A   = $null           # anchor time for Split-ByBoot when the event time isn't the right one
         }
-        $key = "$LogName/$($row.Id)"
-        if (-not $script:FieldsSeen.ContainsKey($key)) { $script:FieldsSeen[$key] = @($data.Keys | Sort-Object) }
+        $key = "$LogName/$($e.ProviderName)/$($row.Id)/v$($e.Version)"
+        if (!$script:FieldsSeen.ContainsKey($key)) { $script:FieldsSeen[$key] = @() }
+        foreach ($field in $data.Keys) {
+            if ($script:FieldsSeen[$key] -notcontains $field) { $script:FieldsSeen[$key] += $field }
+        }
         $row
+    }
+    if ($decodeErrors) {
+        if ($status -eq 'ok') { $status = 'partial' }
+        Set-Source $Label $status $events.Count ("$decodeErrors XML decode failure(s). $message".Trim())
+        $script:Sources[$Label].decodeErrors = $decodeErrors
     }
 }
 
@@ -565,6 +577,8 @@ function Build-Degraders {
     $list = @(foreach ($r in $Rows | Where-Object { $Ids -contains $_.Id }) {
         $name = Get-First $r 'FriendlyName', 'Name', 'FileName', 'ImagePath'
         [pscustomobject]@{
+            recordId      = $r.Rec
+            t             = $r.T
             kind          = $DegraderKinds[$r.Id]
             name          = if ($name) { [string]$name } else { "(event $($r.Id))" }
             file          = [string](Get-First $r 'Name')
@@ -698,6 +712,7 @@ function Build-Policy {
         $scope = if ($r.Id -eq 1501 -or $r.Id -eq 1503) { 'user' } elseif ($r.Id -eq 1500 -or $r.Id -eq 1502) { 'machine' }
                  elseif ($r.Uid -and $r.Uid -ne 'S-1-5-18') { 'user' } else { 'machine' }
         [pscustomobject]@{
+            recordId = $r.Rec
             id     = $r.Id
             t      = $r.T
             scope  = $scope
@@ -778,23 +793,26 @@ function Build-Logon {
     # The primary session: the first successful sign-in, the profile load that follows it, and that user's logon tasks -
     # all of them before the next sign-in begins, so one session's sign-in is never combined with another's tasks.
     $lo = if ($authP) { [long]$authP.startMs - 5000 } else { [long]::MinValue }
-    $profP = $profs | Where-Object { $_.startMs -ge $lo } | Select-Object -First 1
+    # Authentication has no reliable user identity. Never search through the next
+    # successful sign-in to find a profile for the first one.
+    $nextAuth = if ($okAuth.Count -gt 1) { [long]$okAuth[1].startMs } else { [long]::MaxValue }
+    $profP = $profs | Where-Object { $_.startMs -ge $lo -and $_.startMs -lt $nextAuth } | Select-Object -First 1
     $pStart = if ($authP) { [long]$authP.startMs } elseif ($profP) { [long]$profP.startMs } else { $null }
     $puid = if ($profP) { $profP.uid } else { $null }
-    # Where the primary session's own events stop: another user's tasks are already told apart by their SID, so with a
-    # known user only that user's next sign-in counts; without one (no profile events), any next sign-in.
-    $later = @(if ($puid) {
-        @($profs | Where-Object { $_ -ne $profP -and $_.uid -eq $puid -and $_.startMs -gt $profP.startMs } | ForEach-Object { [long]$_.startMs })
-    } else {
-        @(@($okAuth | Select-Object -Skip 1 | ForEach-Object { [long]$_.startMs }) +
-            @($profs | Where-Object { $profP -and $_ -ne $profP -and $_.startMs -gt $profP.startMs } | ForEach-Object { [long]$_.startMs }))
+    $next = $nextAuth
+    if ($profP) {
+        $later = $profs | Where-Object { $_.startMs -gt $profP.startMs -and (!$puid -or $_.uid -eq $puid) } | Select-Object -First 1
+        if ($later -and $later.startMs -lt $next) { $next = $later.startMs }
+    }
+    # Filter both ends before pairing. This also scopes Run keys, apps and shell phases.
+    $Shell = @($Shell | Where-Object {
+        $_ -and ($null -eq $pStart -or $_.T -ge $pStart - 5000) -and $_.T -lt $next -and
+        (!$puid -or !$_.Uid -or $_.Uid -eq $puid)
     })
-    $next = if ($later.Count) { [long]($later | Measure-Object -Minimum).Minimum } else { [long]::MaxValue }
-    $inPrimary = { param($x) ($null -eq $pStart -or $x.startMs -ge $pStart - 5000) -and $x.startMs -lt $next -and (-not $puid -or -not $x.uid -or $x.uid -eq $puid) }
-
-    $tasks = @(Get-Pairs $Shell 62170 62171 { param($r) "$($r.Uid)|$($r.D['TaskName'])" } -NameField TaskName -WithUid | Where-Object { & $inPrimary $_ })
+    $tasks = @(Get-Pairs $Shell 62170 62171 { param($r) "$($r.Uid)|$($r.D['TaskName'])" } -NameField TaskName)
     $all = & $span ($tasks | Where-Object { $_.name -eq 'AllLogonTasks' } | Sort-Object startMs | Select-Object -First 1)
-    $rest = @($tasks | Where-Object { $_.name -ne 'AllLogonTasks' } | Sort-Object @{ e = 'durMs'; Descending = $true }, name | Select-Object -First $TopTasks | ForEach-Object { & $span $_ })
+    $others = @($tasks | Where-Object { $_.name -ne 'AllLogonTasks' })
+    $rest = @($others | Sort-Object @{ e = 'durMs'; Descending = $true }, name | Select-Object -First $TopTasks | ForEach-Object { & $span $_ })
     # An empty pipeline yields "AutomationNull", which Windows PowerShell 5.1 serialises as {} - force a real $null.
     if (-not $authP) { $authP = $null }
     $profOut = & $span $profP
@@ -807,6 +825,7 @@ function Build-Logon {
                 sid     = $(if ($Anonymize -or -not $sid) { $null } else { $sid })
                 user    = Protect-Name (Resolve-Account $sid)
                 session = ConvertTo-Number $_.row.D['Session']
+                recordId = $_.row.Rec
                 startMs = $_.startMs; endMs = $_.endMs; durMs = $_.durMs
             }
         })
@@ -822,12 +841,12 @@ function Build-Logon {
         @(Get-Pairs $Shell 62408 62409 { param($r) "$($r.Uid)|$($r.D['Command'])" } -NameField Command | ForEach-Object { $_ | Add-Member -NotePropertyName kind -NotePropertyValue 'packaged' -PassThru }) |
         Where-Object { $_ } | ForEach-Object {
             [pscustomobject]@{ name = (Get-AppName $_.name); kind = $_.kind; command = (Limit-Text $_.name 160); startMs = $_.startMs; endMs = $_.endMs; durMs = $_.durMs }
-        } | Sort-Object @{ e = 'durMs'; Descending = $true }, command | Select-Object -First $TopApps)
+        } | Sort-Object @{ e = 'durMs'; Descending = $true }, command)
 
     # who signed in, and what kind of profile (the primary session's profile events; 67 is logged as SYSTEM, so by time)
     $user = $null
-    $p1 = if ($profP) { $profP.row } else { $ProfRows | Where-Object { $_.Id -eq 1 } | Select-Object -First 1 }
-    $p67lo = if ($profP) { [long]$profP.startMs } else { [long]::MinValue }
+    $p1 = if ($profP) { $profP.row } else { $ProfRows | Where-Object { $_.Id -eq 1 -and $_.T -ge $lo -and $_.T -lt $next } | Select-Object -First 1 }
+    $p67lo = if ($profP) { [long]$profP.startMs } else { $lo }
     $p67 = $ProfRows | Where-Object { $_.Id -eq 67 -and $_.T -ge $p67lo -and $_.T -lt $next } | Sort-Object T | Select-Object -First 1
     if ($p1 -or $p67) {
         $name = $null
@@ -844,14 +863,17 @@ function Build-Logon {
     if (-not ($authP -or $profP -or $all -or $rest.Count -or $apps.Count)) { return $null }
     [pscustomobject]@{
         auth           = $authP
+        nextSignInMs   = if ($next -ne [long]::MaxValue) { $next } else { $null }
         failedAuth     = $failed
         profile        = $profOut
         user           = $user
         allTasks       = $all
         tasks          = $rest
+        taskCount      = $others.Count
         shellPhases    = $phases
         startupBatches = $batches
-        startupApps    = $apps
+        startupApps    = @($apps | Select-Object -First $TopApps)
+        startupAppCount = $apps.Count
         sessions       = $sessions
         sessionCount   = $sessions.Count
     }
@@ -883,7 +905,7 @@ function Build-Mdm {
     foreach ($r in $sorted | Where-Object { $_.Id -eq 208 -or $_.Id -eq 209 -or $_.Id -eq 201 }) {
         if ($r.Id -eq 208) {
             if ($openS) { $sessions.Add($openS) }
-            $openS = [pscustomobject]@{ startMs = $r.T; endMs = $null; durMs = $null; server = [string]$r.D['Message2']; enrollment = [string]$r.D['Message1']; result = $null; ok = $null }
+            $openS = [pscustomobject]@{ recordId = $r.Rec; startMs = $r.T; endMs = $null; durMs = $null; server = [string]$r.D['Message2']; enrollment = [string]$r.D['Message1']; result = $null; ok = $null }
         }
         elseif ($openS -and $r.Id -eq 209) {
             $hr = Get-First $r 'HRESULT'
@@ -900,6 +922,7 @@ function Build-Mdm {
             $r = $_                              # switch rebinds $_
             $u = [string]$r.D['Message4']
             [pscustomobject]@{
+                recordId = $r.Rec
                 t      = $r.T
                 op     = if ($r.Id -eq 819) { 'delete' } else { 'set' }
                 policy = [string]$r.D['Message1']
@@ -936,7 +959,7 @@ function Build-Mdm {
                 1924 { "App install failed: {0}" -f $r.D['Message2'] }
                 default { 'OMA-DM message failed to send' }
             }
-            [pscustomobject]@{ t = $r.T; id = $r.Id; text = Limit-Text $what 200; result = [string](Get-First $r 'HexInt1', 'HRESULT', 'HexInt3') }
+            [pscustomobject]@{ recordId = $r.Rec; t = $r.T; id = $r.Id; text = Limit-Text $what 200; result = [string](Get-First $r 'HexInt1', 'HRESULT', 'HexInt3') }
         })
 
     if ($sessions.Count -eq 0 -and $pol.Count -eq 0 -and $errors.Count -eq 0) { return $null }
@@ -958,7 +981,7 @@ function Build-Issues {
         1097 = 'Entra ID'; 1098 = 'Entra ID'; 1104 = 'Entra ID'; 1081 = 'Entra ID'; 1082 = 'Entra ID'; 1088 = 'Entra ID' }
     $list = @($Rows | Sort-Object T, Rec | ForEach-Object {
             $text = if ($_.Msg) { $_.Msg } else { ($_.D.Values | Where-Object { $_ }) -join ' ' }
-            [pscustomobject]@{ t = $_.T; id = $_.Id; source = $src[$_.Id]; text = Limit-Text $text 240 }
+            [pscustomobject]@{ channel = $_.Channel; recordId = $_.Rec; t = $_.T; id = $_.Id; source = $src[$_.Id]; text = Limit-Text $text 240 }
         } | Select-Object -First $TopIssues)
     if ($list.Count -eq 0) { return }
     $list
@@ -1038,6 +1061,7 @@ function Read-ImeLogs {
 function Build-Ime {
     param($Rows)
     if (-not $Rows -or @($Rows).Count -eq 0) { return $null }
+    $script:ImeLines += @($Rows).Count
     $units = New-Object System.Collections.Generic.List[object]
     $open = @{}
     $close = { param($k) $u = $open[$k]; if ($u) { $u.durMs = $u.endMs - $u.startMs; $units.Add($u); $open.Remove($k) } }
@@ -1113,6 +1137,9 @@ function Add-Derived {
     if ($screenReady -and $screenReady -lt $s0) { $screenReady = $null }
     $wait = if ($screenReady -and $au -and $au.startMs -gt $screenReady) { [pscustomobject]@{ startMs = $screenReady; endMs = [long]$au.startMs } } else { $null }
 
+    # The display must not extend readiness, or fold any boot time into wait/sign-in.
+    $endMs = if ($tk -and $tk.endMs -ge $s0) { [long]$tk.endMs } else { $null }
+    $signIn = if ($au) { [long]$au.startMs } elseif ($pr) { [long]$pr.startMs } else { $null }
     $cand = New-Object System.Collections.Generic.List[object]
     foreach ($c in @(
             @{ k = 'machinePolicy'; x = $mp;   logon = $false },
@@ -1122,24 +1149,33 @@ function Add-Derived {
             @{ k = 'userPolicy';    x = $up;   logon = $true },
             @{ k = 'logonTasks';    x = $tk;   logon = $true })) {
         if ($c.x -and $c.x.startMs -and $c.x.endMs -and $c.x.endMs -gt $c.x.startMs -and $c.x.startMs -ge $s0) {
-            $cand.Add([pscustomobject]@{ k = $c.k; s = [long]$c.x.startMs; e = [long]$c.x.endMs; logon = $c.logon })
+            $s = [long]$c.x.startMs; $e = [long]$c.x.endMs
+            if ($endMs -and $e -gt $endMs) { $e = $endMs }
+            if ($c.logon -and $signIn -and $s -lt $signIn) { $s = $signIn }
+            if ($c.k -eq 'machinePolicy') {
+                $limit = if ($wait) { $wait.startMs } else { $signIn }
+                if ($limit -and $e -gt $limit) { $e = $limit }
+            }
+            if ($e -gt $s) { $cand.Add([pscustomobject]@{ k = $c.k; s = $s; e = $e; logon = $c.logon }) }
         }
     }
-    $logonStarts = @($cand | Where-Object { $_.logon } | ForEach-Object { $_.s })
     $phases = New-Object System.Collections.Generic.List[object]
     $fw = $Boot.firmware
     $fwMs = if ($fw -and $fw.firmwareMs -gt 0) { [long]$fw.firmwareMs } else { $null }
-    $ldMs = if ($fw -and $fw.loaderMs -gt 0) { [long]$fw.loaderMs } else { $null }
-    if ($fwMs) { $phases.Add([pscustomobject]@{ key = 'firmware'; startMs = - ($fwMs + [long]$ldMs); durMs = $fwMs + [long]$ldMs }) }
-    $endMs = $null
+    $ldMs = if ($fw -and $null -ne $fw.loaderMs -and $fw.loaderMs -ge 0) { [long]$fw.loaderMs } else { $null }
+    if ($fwMs -and $null -ne $ldMs) { $phases.Add([pscustomobject]@{ key = 'firmware'; startMs = - ($fwMs + $ldMs); durMs = $fwMs + $ldMs }) }
 
-    if ($cand.Count -gt 0) {
-        $logonBegin = if ($logonStarts.Count) { ($logonStarts | Measure-Object -Minimum).Minimum } else { [long]::MaxValue }
+    if ($cand.Count -gt 0 -or $endMs) {
+        $logonBegin = if ($signIn) { $signIn } else { [long]::MaxValue }
         $cursor = $s0
         foreach ($c in ($cand | Sort-Object s)) {
             $s = [math]::Max($c.s, $cursor)
             if ($c.e -le $s) { continue }
-            if (($s - $cursor) -ge $GapFoldMs) {
+            if ($cursor -lt $logonBegin -and $s -ge $logonBegin) {
+                $phases.Add([pscustomobject]@{ key = 'boot'; startMs = $cursor - $s0; durMs = $logonBegin - $cursor })
+                $cursor = $logonBegin
+            }
+            if (($s - $cursor) -ge $GapFoldMs -or ($c.k -eq 'signInWait' -and $s -gt $cursor)) {
                 $gk = if ($cursor -lt $logonBegin) { 'boot' } else { 'other' }
                 $phases.Add([pscustomobject]@{ key = $gk; startMs = $cursor - $s0; durMs = $s - $cursor })
                 $cursor = $s
@@ -1147,11 +1183,13 @@ function Add-Derived {
             $phases.Add([pscustomobject]@{ key = $c.k; startMs = $cursor - $s0; durMs = $c.e - $cursor })
             $cursor = $c.e
         }
-        $endMs = $cursor
+        if ($endMs -and $cursor -lt $endMs) {
+            $phases.Add([pscustomobject]@{ key = 'other'; startMs = $cursor - $s0; durMs = $endMs - $cursor })
+        }
     }
 
     $dur = { param($x) if ($x -and $x.endMs -and $x.startMs) { [long]($x.endMs - $x.startMs) } else { $null } }
-    $signInMs = if ($au) { [long]$au.startMs - $s0 } elseif ($pr) { [long]$pr.startMs - $s0 } else { $null }
+    $signInMs = if ($signIn) { $signIn - $s0 } else { $null }
     # The wait is only known when both ends are: sign-in screen ready and authentication start. Without the first,
     # boot and the user's delay cannot be told apart, so the wait - and every total that excludes it - stays unknown.
     $waitMs = if ($screenReady -and $au) { [math]::Max([long]0, [long]$au.startMs - $screenReady) } else { $null }
@@ -1172,8 +1210,8 @@ function Add-Derived {
         logonTasksMs         = & $dur $tk
         readyMs              = $readyMs
         readyExclWaitMs      = $readyExcl
-        signInToReadyMs      = if ($tk -and $endMs -and $null -ne $signInMs) { $endMs - $s0 - $signInMs } else { $null }
-        powerOnToReadyMs     = if ($null -ne $readyExcl -and $fwMs) { $readyExcl + $fwMs + [long]$ldMs } else { $null }
+        signInToReadyMs      = if ($au -and $endMs -and $endMs -ge $signIn) { $endMs - $signIn } else { $null }
+        powerOnToReadyMs     = if ($null -ne $readyExcl -and $fwMs -and $null -ne $ldMs) { $readyExcl + $fwMs + $ldMs } else { $null }
         networkMs            = if ($Boot.network -and $Boot.network.firstConnectedMs) { $Boot.network.firstConnectedMs - $s0 } else { $null }
         mdmSessions          = if ($Boot.mdm) { @($Boot.mdm.sessions).Count } else { $null }
         mdmPolicies          = if ($Boot.mdm) { $Boot.mdm.policyCount } else { $null }
@@ -1209,16 +1247,18 @@ $ByStart = { param($x) "$($x.startMs)" }
 $MergeSpecs = @{
     'winlogon'               = @{ key = { param($x) "$($x.event)|$($x.subscriber)|$($x.startMs)" }; post = { param($a) $a | Sort-Object startMs, endMs, event, subscriber | Select-Object -First $TopSubscribers } }
     'degraders'              = @{ key = { param($x) "$($x.kind)|$($x.name)" }; post = { param($a) $a | Sort-Object { if ($null -ne $_.degradationMs) { $_.degradationMs } else { 0 } }, name -Descending | Select-Object -First $TopDegraders } }
-    'issues'                 = @{ key = { param($x) "$($x.id)|$($x.t)" }; post = { param($a) $a | Sort-Object t, id | Select-Object -First $TopIssues } }
+    'issues'                 = @{ key = { param($x) "$($x.id)|$($x.t)|$($x.text)" }; post = { param($a) $a | Sort-Object t, id, recordId | Select-Object -First $TopIssues } }
     'logon.tasks'            = @{ key = { param($x) "$($x.name)|$($x.startMs)" }; post = { param($a) $a | Sort-Object @{ e = 'durMs'; Descending = $true }, name | Select-Object -First $TopTasks } }
     'logon.shellPhases'      = @{ key = { param($x) "$($x.name)|$($x.startMs)" }; post = { param($a) $a | Sort-Object startMs, endMs, name } }
     'logon.startupBatches'   = @{ key = { param($x) "$($x.name)|$($x.startMs)" }; post = { param($a) $a | Sort-Object startMs, name } }
     'logon.startupApps'      = @{ key = { param($x) "$($x.command)|$($x.startMs)" }; post = { param($a) $a | Sort-Object @{ e = 'durMs'; Descending = $true }, command | Select-Object -First $TopApps } }
-    'logon.sessions'         = @{ key = $ByStart; post = { param($a) $a | Sort-Object startMs } }
-    'policy.runs'            = @{ key = { param($x) "$($x.activityId)" }; post = { param($a) $a | Sort-Object startMs } }
+    'logon.sessions'         = @{ key = { param($x) "$($x.startMs)|$($x.session)" }; post = { param($a) $a | Sort-Object startMs, session } }
+    'policy.runs'            = @{ key = { param($x) "$($x.activityId)" }; post = { param($a) $a | Sort-Object startMs }; nested = 'run' }
+    'run.extensions'         = @{ key = { param($x) "$($x.id)|$($x.name)|$($x.endMs)" }; post = { param($a) $a | Sort-Object ms -Descending | Select-Object -First $TopExtensions } }
+    'run.calls'              = @{ key = { param($x) "$($x.name)|$($x.endMs)" }; post = { param($a) $a | Sort-Object ms -Descending | Select-Object -First 15 } }
     'policy.system'          = @{ key = { param($x) "$($x.id)|$($x.t)" }; post = { param($a) $a | Sort-Object t, id } }
     'network.connects'       = @{ key = { param($x) "$($x.t)" }; post = { param($a) $a | Sort-Object t | Select-Object -First 5 } }
-    'mdm.sessions'           = @{ key = $ByStart; post = { param($a) $a | Sort-Object startMs } }
+    'mdm.sessions'           = @{ key = { param($x) "$($x.startMs)|$($x.enrollment)" }; post = { param($a) $a | Sort-Object startMs } }
     'mdm.policies'           = @{ key = { param($x) "$($x.t)|$($x.op)|$($x.policy)|$($x.area)|$($x.scope)" }; post = { param($a) $a | Sort-Object t, policy | Select-Object -First $TopMdmPolicies } }
     'mdm.bursts'             = @{ key = $ByStart; post = { param($a) $a | Sort-Object startMs } }
     'mdm.areas'              = @{ key = { param($x) "$($x.name)" }; prefer = 'count'; post = { param($a) $a | Sort-Object @{ e = 'count'; Descending = $true }, name | Select-Object -First 40 } }
@@ -1228,8 +1268,8 @@ $MergeSpecs = @{
     'ime.errors'             = @{ key = { param($x) "$($x.text)" }; prefer = 'count'; post = { param($a) $a | Sort-Object @{ e = 'count'; Descending = $true }, text | Select-Object -First 12 } }
     'shutdownPerf.degraders' = @{ key = { param($x) "$($x.kind)|$($x.name)" }; post = { param($a) $a | Sort-Object { if ($null -ne $_.degradationMs) { $_.degradationMs } else { 0 } }, name -Descending | Select-Object -First $TopDegraders } }
 }
-$MergeMax = @('logon.failedAuth', 'mdm.policyCount')          # counts: the larger one saw more
-$MergeMin = @('ime.firstMs', 'network.firstConnectedMs')       # first-seen times: the earlier one saw more
+$MergeMax = @('logon.failedAuth', 'logon.taskCount', 'logon.startupAppCount', 'mdm.policyCount')
+$MergeMin = @('ime.firstMs', 'network.firstConnectedMs', 'logon.nextSignInMs')
 
 function Get-Completeness {
     # how many properties carry a value - a partial re-read of the same record has fewer
@@ -1242,14 +1282,24 @@ function Merge-List {
     # Union of two lists by record identity. On a match the more complete record wins (ties: $New).
     param($New, $Old, $Spec)
     $map = [ordered]@{}
-    foreach ($x in @($Old)) { if ($null -ne $x) { $map[[string](& $Spec.key $x)] = $x } }
-    foreach ($x in @($New)) {
+    # Record IDs are channel-local and may reset. Include the event time. When
+    # upgrading a legacy list, replace one matching fallback with its identified row.
+    $identified = @{}
+    foreach ($x in (@($Old) + @($New))) {
         if ($null -eq $x) { continue }
         $k = [string](& $Spec.key $x)
+        if ($null -ne $x.recordId) {
+            $identified[$k] = $true
+            $map.Remove($k)
+            $k = "record|$($x.channel)|$($x.id)|$($x.t)|$($x.startMs)|$($x.recordId)"
+        } elseif ($identified.ContainsKey($k)) { continue }
         if ($map.Contains($k)) {
             $o = $map[$k]
             $keepOld = if ($Spec.prefer) { [double]$o.($Spec.prefer) -gt [double]$x.($Spec.prefer) } else { (Get-Completeness $o) -gt (Get-Completeness $x) }
-            if (-not $keepOld) { $map[$k] = $x }
+            if ($Spec.nested) {
+                if ($o.complete -ne $x.complete) { $keepOld = [bool]$o.complete }
+                $map[$k] = if ($keepOld) { Merge-Section $o $x $Spec.nested } else { Merge-Section $x $o $Spec.nested }
+            } elseif (-not $keepOld) { $map[$k] = $x }
         }
         else { $map[$k] = $x }
     }
@@ -1263,7 +1313,25 @@ function Merge-Section {
     if ($null -eq $Old) { return $New }
     if ($null -eq $New) { return $Old }
     if ($New -isnot [pscustomobject] -or $Old -isnot [pscustomobject]) { return $New }
+    $distinct = $false
+    if ($Path -eq 'logon') {
+        $aStart = Get-PrimaryStart $New
+        $bStart = Get-PrimaryStart $Old
+        # Never fill primary fields across distinct sessions. Keep the earliest
+        # evidence even if only the later session survived log rollover.
+        $differentAuth = $New.auth.startMs -and $Old.auth.startMs -and $New.auth.startMs -ne $Old.auth.startMs
+        if ($differentAuth -or ($aStart -and $bStart -and $aStart -ne $bStart -and
+            !($New.profile.startMs -and $New.profile.startMs -eq $Old.profile.startMs) -and
+            !($New.allTasks.startMs -and $New.allTasks.startMs -eq $Old.allTasks.startMs))) {
+            $distinct = $true
+            if ($bStart -lt $aStart) { $New, $Old = $Old, $New }
+            if (!$New.nextSignInMs -or $New.nextSignInMs -gt (Get-PrimaryStart $Old)) {
+                $New | Add-Member -NotePropertyName nextSignInMs -NotePropertyValue (Get-PrimaryStart $Old) -Force
+            }
+        }
+    }
     foreach ($p in $Old.PSObject.Properties) {
+        if ($distinct -and $p.Name -notin 'sessions','failedAuth') { continue }
         $np = $New.PSObject.Properties[$p.Name]
         $key = "$Path.$($p.Name)"
         $spec = $MergeSpecs[$key]
@@ -1278,14 +1346,44 @@ function Merge-Section {
             if ($np) { $New.($p.Name) = $p.Value } else { $New | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
         }
     }
+    if ($Path -eq 'logon' -and $New.nextSignInMs) {
+        # Older collectors could have borrowed later data even with the same auth.
+        $cut = $New.nextSignInMs
+        if ($New.profile.startMs -ge $cut) {
+            $New.profile = $null
+            if ($New.user) { $New.user = $null }
+        }
+        if ($New.allTasks.endMs -ge $cut) { $New.allTasks = $null }
+        foreach ($field in 'tasks','startupApps','shellPhases','startupBatches') {
+            if ($New.$field) { $New.$field = @($New.$field | Where-Object { $_.endMs -lt $cut }) }
+        }
+    }
     $New
+}
+
+function Get-PrimaryStart {
+    param($Logon)
+    foreach ($field in 'auth','profile','allTasks') {
+        if ($Logon.$field.startMs) { return [long]$Logon.$field.startMs }
+    }
 }
 
 function Merge-Boot {
     # Keep whatever an earlier run saw that this run no longer can (logs roll over). Derived fields are rebuilt.
     # $New wins where both have a value; for a boot this run saw only part of, the caller passes the history copy as $New.
-    param($New, $Old)
+    param($New, $Old, [switch]$PartialRead)
     if ($null -eq $Old) { return $New }
+    # On a carry read $New is the saved boot. The start of the current query
+    # may cut through an authentication. Only enrich a proven matching session.
+    if ($PartialRead -and $Old.logon) {
+        $primary = Get-PrimaryStart $New.logon
+        if (!$primary -or $primary -ne (Get-PrimaryStart $Old.logon)) {
+            $Old.logon = [pscustomobject]@{
+                sessions = @($Old.logon.sessions | Where-Object { $_ })
+                failedAuth = $Old.logon.failedAuth
+            }
+        }
+    }
     foreach ($p in $Old.PSObject.Properties) {
         if ($p.Name -in 'phases', 'totals') { continue }
         $np = $New.PSObject.Properties[$p.Name]
@@ -1302,6 +1400,13 @@ function Update-Merged {
     # Counts and summaries that depend on merged lists are rebuilt from them.
     param($Boot)
     $lg = $Boot.logon
+    foreach ($name in 'task','startupApp') {
+        $countKey = $name + 'Count'
+        $listKey = $name + 's'
+        if ($lg -and $lg.PSObject.Properties[$countKey] -and $lg.$listKey.Count -gt $lg.$countKey) {
+            $lg.$countKey = $lg.$listKey.Count
+        }
+    }
     if ($lg -and $lg.PSObject.Properties['sessions']) {
         $n = @($lg.sessions | Where-Object { $_ }).Count
         if ($lg.PSObject.Properties['sessionCount']) { $lg.sessionCount = $n } else { $lg | Add-Member -NotePropertyName sessionCount -NotePropertyValue $n }
@@ -1407,11 +1512,26 @@ function Test-BootRecord {
     [long]$Boot.id -eq [long]$Boot.bootStartMs -and [long]$Boot.bootStartMs -gt 946684800000
 }
 
+function Read-History {
+    param([string]$Path)
+    $saved = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($saved -isnot [pscustomobject] -or ($saved.tool -and $saved.tool -ne 'BootView') -or $saved.boots -isnot [array]) {
+        throw 'Invalid BootView history. Preserve the file and restore a valid history or use another output directory.'
+    }
+    if ($saved.PSObject.Properties['schema'] -and ("$($saved.schema)" -notmatch '^[1-9][0-9]*$' -or [long]$saved.schema -gt $SchemaVersion)) {
+        throw "Unsupported BootView schema $($saved.schema). History left unchanged."
+    }
+    $saved
+}
+
 function Write-Report {
     # Embeds the JSON into the viewer template and writes a single self-contained HTML file. Returns its path.
     param([string]$Json)
     $template = Join-Path $ScriptRoot 'viewer\report-template.html'
-    if (-not (Test-Path $template)) { Write-RunLog "Report template not found at $template; wrote JSON only." 'WARN'; return $null }
+    if (-not (Test-Path $template)) {
+        if ($ReportOnly) { throw "Report template not found at $template." }
+        Write-RunLog "Report template not found at $template; wrote JSON only." 'WARN'; return $null
+    }
     $html = [IO.File]::ReadAllText($template, (New-Object System.Text.UTF8Encoding($false)))
     # The JSON sits inside a <script> block. "\u003c" is the same character to JSON.parse but cannot close that block
     # or open a comment, which a "</script>" inside a service name or startup command would otherwise do.
@@ -1428,7 +1548,6 @@ $exitCode = 0
 $runLock = $null
 try {
     Initialize-Log $OutputDir
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
     $historyPath = Join-Path $OutputDir 'history.json'
     $latestPath = Join-Path $OutputDir 'latest.json'
 
@@ -1448,17 +1567,22 @@ try {
 
     if ($ReportOnly) {
         if (-not (Test-Path $historyPath)) { throw "No history at $historyPath - run the collector first." }
-        $json = [IO.File]::ReadAllText($historyPath, $utf8)
+        $h = Read-History $historyPath
+        $rb = @($h.boots)
+        foreach ($b in $rb) {
+            if (!(Test-BootRecord $b)) { throw 'Malformed boot in history.' }
+            Repair-EmptyObjects $b
+            foreach ($k in 'phases', 'totals') { if (!$b.PSObject.Properties[$k]) { $b | Add-Member -NotePropertyName $k -NotePropertyValue $null } }
+            $null = Add-Derived $b
+        }
         if ($Anonymize) {
             # -ReportOnly -Anonymize: the report is scrubbed; history.json on disk is left as it is
-            $h = $json | ConvertFrom-Json
-            $rb = @($h.boots | Where-Object { $_ })
-            foreach ($b in $rb) { Repair-EmptyObjects $b; Register-BootNames $b }
+            foreach ($b in $rb) { Register-BootNames $b }
             foreach ($b in $rb) { Protect-Boot $b }
             $h.boots = $rb
             if ($h.device) { if ($h.device.PSObject.Properties['anonymized']) { $h.device.anonymized = $true } else { $h.device | Add-Member -NotePropertyName anonymized -NotePropertyValue $true } }
-            $json = ConvertTo-Json -InputObject $h -Depth 32 -Compress
         }
+        $json = ConvertTo-Json -InputObject $h -Depth 32 -Compress
         $reportPath = Write-Report $json
         Write-RunLog "Report:   $reportPath"
         if ($Open -and $reportPath) { Start-Process $reportPath }
@@ -1471,19 +1595,9 @@ try {
 
     # Existing history is read first: a later run only needs the logs written since the previous one.
     $old = @{}; $prevCollectedMs = $null; $oldFields = $null; $prevAnonymized = $false
+    $h = $null
     if (Test-Path $historyPath) {
-        $h = $null
-        try {
-            # read as UTF-8 explicitly: Windows PowerShell 5.1's Get-Content treats BOM-less files as ANSI
-            $h = [IO.File]::ReadAllText($historyPath, $utf8) | ConvertFrom-Json
-            if ($h -isnot [pscustomobject] -or ($h.tool -and $h.tool -ne 'BootView') -or -not $h.PSObject.Properties['boots']) { throw 'not a BootView history file' }
-        }
-        catch {
-            $bak = '{0}.{1:yyyyMMdd-HHmmss}.bak' -f $historyPath, (Get-Date)
-            Write-RunLog "Could not read existing history ($($_.Exception.Message)); keeping it as $bak and starting fresh." 'WARN'
-            Move-Item -LiteralPath $historyPath -Destination $bak -Force
-            $h = $null
-        }
+        $h = Read-History $historyPath
         if ($h -and $h.device -and -not (Test-SameDevice $h.device $device)) {
             # another device's history (a copied or shared output folder): never relabel it as this device
             $q = '{0}.foreign-{1}-{2:yyyyMMdd-HHmmss}.json' -f ($historyPath -replace '\.json$', ''), ($h.device.name -replace '[^\w.-]', '_'), (Get-Date)
@@ -1506,7 +1620,8 @@ try {
         }
     }
     foreach ($b in $old.Values) { Register-BootNames $b }          # -Anonymize: learn names from non-anonymised records
-    $since = (Get-Date).AddDays(-$Days)
+    $windowFloor = (Get-Date).AddDays(-$Days)
+    $since = $windowFloor
     $incremental = $false
     if (-not $FullRescan -and $prevCollectedMs) {
         $resume = [DateTimeOffset]::FromUnixTimeMilliseconds($prevCollectedMs).LocalDateTime.AddDays(-$IncrementalOverlapDays)
@@ -1515,46 +1630,84 @@ try {
     Write-RunLog ('BootView {0} on {1}: reading logs since {2:yyyy-MM-dd HH:mm}{3}; elevated: {4}; PowerShell {5}' -f $ToolVersion, $device.name, $since,
         $(if ($incremental) { ' (incremental; -FullRescan re-reads everything)' } else { '' }), $device.elevated, $device.psVersion)
 
-    $mdmLog = 'Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider'
-    $bootRows  = @(Read-Events -Label 'System: Kernel-General 12/13' -LogName 'System' -Provider 'Microsoft-Windows-Kernel-General' -Id 12, 13 -Since $since)
-    $kbRows    = @(Read-Events -Label 'System: Kernel-Boot'          -LogName 'System' -Provider 'Microsoft-Windows-Kernel-Boot' -Id 20, 27, 30, 32 -Since $since)
-    $gpSysRows = @(Read-Events -Label 'System: Group Policy'         -LogName 'System' -Provider 'Microsoft-Windows-GroupPolicy' -Id 1006, 1030, 1053, 1054, 1055, 1058, 1085, 1096, 1112, 1125, 1129, 1500, 1501, 1502, 1503 -Since $since -WithMessage)
-    $u32Rows   = @(Read-Events -Label 'System: shutdown requests'    -LogName 'System' -Provider 'User32' -Id 1074 -Since $since)
-    $scmRows   = @(Read-Events -Label 'System: service failures'     -LogName 'System' -Provider 'Service Control Manager' -Id 7000, 7001, 7009, 7011, 7022, 7023, 7024, 7026, 7031, 7034, 7038, 7043 -Since $since -WithMessage)
-    $pwrRows   = @(Read-Events -Label 'System: Kernel-Power 41'      -LogName 'System' -Provider 'Microsoft-Windows-Kernel-Power' -Id 41 -Since $since -WithMessage)
-    $pwrRows  += @(Read-Events -Label 'System: EventLog 6008'        -LogName 'System' -Provider 'EventLog' -Id 6008 -Since $since -WithMessage)
-    $authRows  = @(Read-Events -Label 'Winlogon'                     -LogName 'Microsoft-Windows-Winlogon/Operational' -Id 1, 2, 811, 812 -Since $since)
-    $profRows  = @(Read-Events -Label 'User Profile Service'         -LogName 'Microsoft-Windows-User Profile Service/Operational' -Id 1, 2, 67 -Since $since)
-    $shellRows = @(Read-Events -Label 'Shell-Core'                   -LogName 'Microsoft-Windows-Shell-Core/Operational' -Id 62170, 62171, 9648, 9649, 9652, 9653, 9703, 9704, 9705, 9706, 9707, 9708, 62408, 62409 -Since $since)
-    $netRows   = @(Read-Events -Label 'Network'                      -LogName 'Microsoft-Windows-NetworkProfile/Operational' -Id 10000 -Since $since)
-    $aadRows   = @(Read-Events -Label 'Entra ID (AAD)'               -LogName 'Microsoft-Windows-AAD/Operational' -Id 1081, 1082, 1088, 1097, 1098, 1104 -Since $since -WithMessage)
-    $mdmRows   = @(Read-Events -Label 'Intune MDM: policies'         -LogName "$mdmLog/Admin" -Id 404, 454, 813, 814, 815, 819, 821, 1924 -Since $since)
-    $mdmRows  += @(Read-Events -Label 'Intune MDM: sync sessions'    -LogName "$mdmLog/Sync" -Id 201, 208, 209 -Since $since)
-    $perfRows  = @(Read-Events -Label 'Diagnostics-Performance'      -LogName 'Microsoft-Windows-Diagnostics-Performance/Operational' -Id 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 200, 201, 202, 203 -Since $since)
-    $gpRows    = @(Read-Events -Label 'Group Policy'                 -LogName 'Microsoft-Windows-GroupPolicy/Operational' -Id 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4016, 5016, 6016, 7016, 5017, 7017, 5126, 5257, 5308, 5311, 5312, 5313, 5314, 5326, 7326, 5340, 5351, 7320, 8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007 -Since $since)
-    $imeRows   = @(Read-ImeLogs -Since $since)
-    $imeSrc = $script:Sources['Intune Management Extension']
-    if ($script:ImeStats.Count -and $imeSrc) {
-        $matched = 'Matched: ' + (($script:ImeStats.GetEnumerator() | ForEach-Object { "$($_.Key) x$($_.Value)" }) -join '; ')
-        $imeSrc.message = if ($imeSrc.message) { "$($imeSrc.message) $matched" } else { $matched }
-    }
+    # Probe the normal window first. Widen the whole correlated read only
+    # when a previously unavailable source becomes readable.
+    do {
+        $retrySince = $since
+        $mdmLog = 'Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider'
+        $bootRows  = @(Read-Events -Label 'System: Kernel-General 12/13' -LogName 'System' -Provider 'Microsoft-Windows-Kernel-General' -Id 12, 13 -Since $since)
+        $boundary = $script:Sources['System: Kernel-General 12/13']
+        if ($boundary.status -notin 'ok','empty') {
+            throw "Cannot establish boot boundaries ($($boundary.status)). $($boundary.message) History not refreshed."
+        }
+        $kbRows    = @(Read-Events -Label 'System: Kernel-Boot'          -LogName 'System' -Provider 'Microsoft-Windows-Kernel-Boot' -Id 20, 27, 30, 32 -Since $since)
+        $gpSysRows = @(Read-Events -Label 'System: Group Policy'         -LogName 'System' -Provider 'Microsoft-Windows-GroupPolicy' -Id 1006, 1030, 1053, 1054, 1055, 1058, 1085, 1096, 1112, 1125, 1129, 1500, 1501, 1502, 1503 -Since $since -WithMessage)
+        $u32Rows   = @(Read-Events -Label 'System: shutdown requests'    -LogName 'System' -Provider 'User32' -Id 1074 -Since $since)
+        $scmRows   = @(Read-Events -Label 'System: service failures'     -LogName 'System' -Provider 'Service Control Manager' -Id 7000, 7001, 7009, 7011, 7022, 7023, 7024, 7026, 7031, 7034, 7038, 7043 -Since $since -WithMessage)
+        $pwrRows   = @(Read-Events -Label 'System: Kernel-Power 41'      -LogName 'System' -Provider 'Microsoft-Windows-Kernel-Power' -Id 41 -Since $since -WithMessage)
+        $pwrRows  += @(Read-Events -Label 'System: EventLog 6008'        -LogName 'System' -Provider 'EventLog' -Id 6008 -Since $since -WithMessage)
+        $authRows  = @(Read-Events -Label 'Winlogon'                     -LogName 'Microsoft-Windows-Winlogon/Operational' -Id 1, 2, 811, 812 -Since $since)
+        $profRows  = @(Read-Events -Label 'User Profile Service'         -LogName 'Microsoft-Windows-User Profile Service/Operational' -Id 1, 2, 67 -Since $since)
+        $shellRows = @(Read-Events -Label 'Shell-Core'                   -LogName 'Microsoft-Windows-Shell-Core/Operational' -Id 62170, 62171, 9648, 9649, 9652, 9653, 9703, 9704, 9705, 9706, 9707, 9708, 62408, 62409 -Since $since)
+        $netRows   = @(Read-Events -Label 'Network'                      -LogName 'Microsoft-Windows-NetworkProfile/Operational' -Id 10000 -Since $since)
+        $aadRows   = @(Read-Events -Label 'Entra ID (AAD)'               -LogName 'Microsoft-Windows-AAD/Operational' -Id 1081, 1082, 1088, 1097, 1098, 1104 -Since $since -WithMessage)
+        $mdmRows   = @(Read-Events -Label 'Intune MDM: policies'         -LogName "$mdmLog/Admin" -Id 404, 454, 813, 814, 815, 819, 821, 1924 -Since $since)
+        $mdmRows  += @(Read-Events -Label 'Intune MDM: sync sessions'    -LogName "$mdmLog/Sync" -Id 201, 208, 209 -Since $since)
+        $perfRows  = @(Read-Events -Label 'Diagnostics-Performance'      -LogName 'Microsoft-Windows-Diagnostics-Performance/Operational' -Id 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 200, 201, 202, 203 -Since $since)
+        $gpRows    = @(Read-Events -Label 'Group Policy'                 -LogName 'Microsoft-Windows-GroupPolicy/Operational' -Id 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007, 4016, 5016, 6016, 7016, 5017, 7017, 5126, 5257, 5308, 5311, 5312, 5313, 5314, 5326, 7326, 5340, 5351, 7320, 8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007 -Since $since)
+        $imeRows   = @(Read-ImeLogs -Since $since)
+        foreach ($label in $script:Sources.Keys) {
+            $src = $script:Sources[$label]
+            $priorSource = $h.sources.$label
+            $from = $since
+            if ($priorSource.retryFromMs) {
+                $priorFrom = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$priorSource.retryFromMs).LocalDateTime
+                if ($priorFrom -lt $from) { $from = $priorFrom }
+                if ($from -lt $windowFloor) { $from = $windowFloor }
+            }
+            if ($src.status -in 'ok','empty') {
+                if ($from -lt $retrySince) { $retrySince = $from }
+            } else {
+                $src.retryFromMs = ConvertTo-EpochMs $from
+            }
+        }
+        $replay = $retrySince -lt $since
+        if ($replay) {
+            $since = $retrySince
+            Write-RunLog ("Recovered source, replaying all channels since {0:s}" -f $since)
+        }
+    } while ($replay)
 
-    $starts = @($bootRows | Where-Object { $_.Id -eq 12 } | Sort-Object T | ForEach-Object { [long]$_.T })
-    $newStarts = $starts.Count
+    $sinceMs = ConvertTo-EpochMs $since
+    $partialIds = @{}
+    $anchors = @{}
+    foreach ($row in $bootRows) { if ($row.Id -eq 12) { $anchors[[string]$row.T] = [long]$row.T } }
+    $freshStarts = $anchors.Count
+    # System can roll over sooner than the other channels. Retain every known
+    # boundary inside the replay, not just the one immediately before it.
+    foreach ($key in $old.Keys) {
+        if ([long]$key -ge $sinceMs -and !$anchors.ContainsKey($key)) {
+            $anchors[$key] = [long]$key
+            $partialIds[$key] = 1
+        }
+    }
+    $starts = @($anchors.Values | Sort-Object)
+    $inWindow = $starts.Count
 
     # The boot that was already running when this run's window begins: its start (event 12) is older than $since, but
     # its later events (more sign-ins, policy refreshes, its shutdown) are in the window. Without its start they would be
     # dropped, or land in no boot at all. Its start comes from the System log if it is still there, else from history.
     # Only a boot history already knows is updated - a boot seen only in part has no record to complete.
-    $sinceMs = ConvertTo-EpochMs $since
     $carry = $null
     try {
         $pe = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 12; EndTime = $since } -MaxEvents 1 -ErrorAction Stop
         if ($pe) { $carry = ConvertTo-EpochMs @($pe)[0].TimeCreated }
-    } catch { }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw "Cannot read prior boot boundary. $($_.Exception.Message)" }
+    }
     if (-not $carry) {
         $prior = @($old.Values | Where-Object { [long]$_.bootStartMs -lt $sinceMs } | ForEach-Object { [long]$_.bootStartMs } | Sort-Object)
-        if ($prior.Count) { $carry = $prior[-1] }
+        if ($prior.Count -and !$old[[string]$prior[-1]].shutdownMs) { $carry = $prior[-1] }
     }
     $carryKnown = $false
     if ($carry -and ($starts.Count -eq 0 -or $carry -lt $starts[0])) {
@@ -1564,8 +1717,7 @@ try {
     else { $carry = $null }
 
     $collected = New-Object System.Collections.Generic.List[object]
-    $partialIds = @{}
-    if ($newStarts -eq 0 -and -not $carryKnown) {
+    if ($inWindow -eq 0 -and -not $carryKnown) {
         if ($old.Count -eq 0) { throw 'No boot events (Kernel-General 12) found in the System log for the requested range.' }
         Write-RunLog 'No boots in the log window; refreshing history and report from earlier runs.'
     }
@@ -1598,7 +1750,7 @@ try {
             # background work counts for this boot while it is near boot start or near sign-in. For the carried-over
             # boot, "sign-in" is the primary sign-in history recorded, not whichever later session this run sees first.
             $ls = if ($logon -and $logon.auth) { [long]$logon.auth.startMs } elseif ($logon -and $logon.profile) { [long]$logon.profile.startMs } else { $null }
-            if ($isCarry) {
+            if ($isCarry -or $partialIds.ContainsKey([string]$s0)) {
                 $ol = $old[[string]$s0].logon
                 $ls = if ($ol -and $ol.auth -and $ol.auth.startMs) { [long]$ol.auth.startMs } elseif ($ol -and $ol.profile -and $ol.profile.startMs) { [long]$ol.profile.startMs } else { $null }
                 $partialIds[[string]$s0] = 1
@@ -1638,13 +1790,21 @@ try {
         }
     }
 
+    $imeSrc = $script:Sources['Intune Management Extension']
+    if ($imeSrc.status -in 'ok','empty','partial') {
+        $imeSrc.linesInScope = $script:ImeLines
+        $imeSrc.matches = $script:ImeStats
+        $matched = if ($script:ImeStats.Count) { ($script:ImeStats.GetEnumerator() | ForEach-Object { "$($_.Key) x$($_.Value)" }) -join '; ' } else { '0' }
+        $imeSrc.message = "Matched: $matched ($script:ImeLines lines in scope). $($imeSrc.message)".Trim()
+    }
+
     # merge with history so the record outlives event-log rollover
     $merged = @{}
     $oldIds = @{}; foreach ($k in $old.Keys) { $oldIds[$k] = 1 }
     foreach ($b in $collected) {
         $key = [string]$b.id
         # a boot this run saw only part of: what history recorded wins, this run adds what is new (sessions, shutdown, ...)
-        $merged[$key] = if ($partialIds.ContainsKey($key)) { Merge-Boot $old[$key] $b } else { Merge-Boot $b $old[$key] }
+        $merged[$key] = if ($partialIds.ContainsKey($key)) { Merge-Boot $old[$key] $b -PartialRead } else { Merge-Boot $b $old[$key] }
         $old.Remove($key)
     }
     foreach ($key in $old.Keys) {
@@ -1671,6 +1831,14 @@ try {
             $script:FieldsSeen[$p.Name] = @(@($p.Value) + @($script:FieldsSeen[$p.Name]) | Where-Object { $_ } | Sort-Object -Unique)
         }
     }
+    $degraded = @($script:Sources.Keys | Where-Object { $script:Sources[$_].status -notin 'ok','empty' })
+    $run = [pscustomobject]@{
+        sinceMs = $sinceMs
+        freshBootStarts = $freshStarts
+        bootsSeen = $collected.Count
+        newBoots = $newCount
+        degradedSources = $degraded
+    }
     $payload = {
         param($bootList)
         [pscustomobject]@{
@@ -1678,6 +1846,7 @@ try {
             tool        = 'BootView'
             toolVersion = $ToolVersion
             collectedMs = $collectedMs
+            run         = $run
             device      = $device
             sources     = $script:Sources
             fieldsSeen  = $script:FieldsSeen
@@ -1724,6 +1893,7 @@ try {
     $last = $boots[-1]
     $summary = 'BootView OK: {0} boots in history, {1} new, {2} re-read; last boot {3:yyyy-MM-dd HH:mm} ready in {4}; {5} source(s) need elevation; {6:N1}s' -f
         $boots.Count, $newCount, ($collected.Count - $newCount), [DateTimeOffset]::FromUnixTimeMilliseconds($last.bootStartMs).LocalDateTime, (& $fmt $last.totals.readyExclWaitMs), $deniedCount, $sw.Elapsed.TotalSeconds
+    if ($degraded.Count) { $summary += "; $($degraded.Count) unavailable or partial source(s)" }
     Write-RunLog $summary -NoConsole
     Write-Output $summary          # last line of stdout: Intune keeps it in the script / remediation output
     if ($Open -and $reportPath) { Start-Process $reportPath }
