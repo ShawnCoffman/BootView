@@ -263,7 +263,7 @@
   var latestMs = boots.length ? boots[boots.length - 1].bootStartMs : 0;
   var hasFirmware = boots.some(function (b) { return b.totals && isNum(b.totals.firmwareMs); });
   var readyBoots = boots.filter(function (b) { return b.totals && isNum(b.totals.readyMs); });
-  var fwShare = readyBoots.length ? readyBoots.filter(function (b) { return isNum(b.totals.firmwareMs); }).length / readyBoots.length : 0;
+  var fwShare = readyBoots.length ? readyBoots.filter(function (b) { return isNum(preWindows(b.totals)); }).length / readyBoots.length : 0;
   var state = { range: 30, type: 'all', view: hasFirmware && fwShare >= 0.5 ? 'power' : 'boot', wait: false, selected: null, wf: 'ready', typ: 'phases' };
 
   // ------------------------------------------------------------------ helpers
@@ -342,7 +342,8 @@
   function whyNotCharted(b) {
     var t = b.totals;
     if (!(b.phases || []).length || !t || !isNum(t.readyMs)) return 'logon';
-    if (state.view === 'power' && !isNum(t.firmwareMs)) return 'firmware';
+    if (state.view === 'logon' && !isNum(t.signInToReadyMs)) return 'logon';
+    if (state.view === 'power' && !isNum(preWindows(t))) return 'firmware';
     if (state.view !== 'logon' && !state.wait && !isNum(t.readyExclWaitMs)) return 'wait';
     return null;
   }
@@ -355,7 +356,14 @@
       return true;
     });
   }
-  function bootTotal(b) { return includedPhases().reduce(function (s, p) { return s + phaseMs(b, p.key); }, 0); }
+  function preWindows(t) {
+    return t && isNum(t.firmwareMs) && isNum(t.loaderMs) ? t.firmwareMs + t.loaderMs : null;
+  }
+  function bootTotal(b) {
+    var t = b.totals;
+    if (state.view === 'logon') return t.signInToReadyMs;
+    return (state.wait ? t.readyMs : t.readyExclWaitMs) + (state.view === 'power' ? preWindows(t) : 0);
+  }
 
   // ------------------------------------------------------------------ header, notices, filters
   function renderHeader() {
@@ -414,7 +422,7 @@
   function renderKpis(list) {
     var host = $('kpis'); host.replaceChildren();
     var data = charted(list), totals = data.map(bootTotal);
-    var fwl = list.map(function (b) { var t = b.totals || {}; return isNum(t.firmwareMs) ? t.firmwareMs + (t.loaderMs || 0) : null; }).filter(isNum);
+    var fwl = list.map(function (b) { return preWindows(b.totals); }).filter(isNum);
     var core = tot(list, 'coreBootMs'), after = tot(list, 'signInToReadyMs');
     var slowest = null;
     data.forEach(function (b, i) { if (!slowest || totals[i] > slowest.r) slowest = { b: b, r: totals[i] }; });
@@ -455,7 +463,7 @@
     list.forEach(function (b) { var r = whyNotCharted(b); if (r) why[r]++; });
     function omitted(n, what) { return n ? ' · ' + n + ' boot' + (n > 1 ? 's' : '') + ' ' + what + ' omitted' : ''; }
     $('chart-sub').textContent = VIEWS[state.view].sub + ', one column per boot' +
-      omitted(why.logon, 'without complete logon data (event logs had already rolled over)') +
+      omitted(why.logon, 'without complete logon data') +
       omitted(why.firmware, 'without firmware timing') +
       omitted(why.wait, 'whose sign-in screen wait is unknown (include the wait to show them)') + '.';
     if (!data.length) { host.append(el('p', { class: 'empty' }, 'No boots with timing data in this range.')); return; }
@@ -611,8 +619,8 @@
     var G = { boot: 'Power-on and Windows boot', wl: 'Winlogon: what startup and sign-in waited for', gp: 'Group Policy', sign: 'Sign-in',
       desk: 'Desktop and startup apps', mgmt: 'Network and Intune', bad: 'Problems' };
 
-    var ld = fw.loaderMs || 0;
-    if (isNum(fw.firmwareMs)) add(G.boot, 'Firmware (POST)', -(fw.firmwareMs + ld), -ld, 'p-firmware', { title: 'UEFI/BIOS from power-on until Windows Boot Manager started (Task Manager “Last BIOS time”).' });
+    var ld = fw.loaderMs;
+    if (isNum(preWindows(fw))) add(G.boot, 'Firmware (POST)', -(fw.firmwareMs + ld), -ld, 'p-firmware', { title: 'UEFI/BIOS from power-on until Windows Boot Manager started (Task Manager “Last BIOS time”).' });
     if (fw.loaderMs) add(G.boot, 'Boot manager + OS loader', -ld, 0, 'p-firmware', { small: fw.bitlockerWaitMs ? 'incl. BitLocker PIN ' + fmt(fw.bitlockerWaitMs) : null });
     var p = b.perf;
     if (p && p.fields) {
@@ -1042,6 +1050,15 @@
     host.append(el('div', { class: 'cardhead' },
       el('div', null, el('h2', { id: 'typ-h' }, 'Typical times across boots'), el('p', { class: 'sub' }, 'Median, 90th percentile and worst case for each item over the ' + list.length + ' boots in view – the per-item breakdown Intune’s totals don’t show. Each boot counts once: when an item ran more than once in a boot, its runs are added up (“Runs” counts them).')),
       el('div', { class: 'ctl' }, el('label', { for: 'typ-sel' }, 'Show'), sel)));
+    if (state.typ === 'tasks' || state.typ === 'apps') {
+      var tasks = state.typ === 'tasks';
+      var limited = list.filter(function (b) {
+        var l = b.logon || {}, rows = arr(tasks ? l.tasks : l.startupApps);
+        var count = tasks ? l.taskCount : l.startupAppCount;
+        return isNum(count) ? count > rows.length : rows.length >= (tasks ? 30 : 25);
+      }).length;
+      if (limited) host.append(el('p', { class: 'notice' }, 'Detail may be truncated for ' + limited + ' of ' + list.length + ' boots. Statistics use retained entries and can favor slower runs.'));
+    }
     var acc = dict();
     list.forEach(function (b) {
       var inBoot = dict();
@@ -1072,7 +1089,7 @@
   // ------------------------------------------------------------------ table
   var COLS = [['Boot', function (b) { return dateLong(b.bootStartMs); }, function (b) { return new Date(b.bootStartMs).toISOString(); }],
     ['Type', function (b) { return bootTypeName(b.bootType); }],
-    ['Firmware + loader', 't', function (t) { return isNum(t.firmwareMs) ? t.firmwareMs + (t.loaderMs || 0) : null; }],
+    ['Firmware + loader', 't', preWindows],
     ['Start → sign-in screen', 't', 'coreBootMs'], ['Sign-in wait', 't', 'signInWaitMs'],
     ['Auth', 't', 'authMs'], ['Profile', 't', 'profileMs'],
     ['Computer policy (blocking)', 't', 'machinePolicyMs'], ['Computer policy (total)', 't', 'machinePolicyTotalMs'],
